@@ -29,6 +29,14 @@ Map<int, String> parseMaster(String text, Uri base) {
   return {for (final (_, height, url) in found) height: url};
 }
 
+/// The separate audio tracks of a master playlist. Empty when the sound is inside the video.
+List<({String language, String url})> parseAudio(String text, Uri base) => [
+  for (final line in text.split('\n').map((l) => l.trim()))
+    if (line.startsWith('#EXT-X-MEDIA:'))
+      if (_attributes(line) case {'TYPE': 'AUDIO', 'URI': final uri} && final a)
+        (language: (a['LANGUAGE'] ?? '').toLowerCase(), url: base.resolve(uri).toString()),
+];
+
 class MediaPlaylist {
   MediaPlaylist(this.segments, this.encrypted);
   final List<String> segments; // absolute URLs

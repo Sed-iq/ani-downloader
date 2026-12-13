@@ -4,7 +4,7 @@ import shutil
 import subprocess
 import threading
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as Pending
 
 import m3u8
 from curl_cffi import requests
@@ -16,9 +16,10 @@ class Cancelled(Exception):
     pass
 
 
-def download(playlist_url, referer, dest, progress=None, cancel=None, workers=8, retries=8):
+def download(playlist_url, referer, dest, progress=None, cancel=None, workers=8, retries=8, remux=None):
     """Save the stream at `dest`. progress(done, total, nbytes) is called after each segment,
-    nbytes counting only what this run fetched.
+    nbytes counting only what this run fetched. remux(ts, dest) turns the finished transport
+    stream into `dest`; the default is a plain ffmpeg stream copy.
 
     A failed or stopped download leaves `dest`.part.ts behind, and the next call resumes it."""
     if not shutil.which("ffmpeg"):
@@ -85,9 +86,7 @@ def download(playlist_url, referer, dest, progress=None, cancel=None, workers=8,
             out.truncate(offset)  # drop a segment half-written when the last run died
             out.seek(offset)
             while pending:
-                data = pending.popleft().result()
-                if cancel.is_set():
-                    raise Cancelled
+                data = _result(pending.popleft(), cancel)
                 out.write(data)
                 out.flush()
                 done += 1
@@ -96,11 +95,26 @@ def download(playlist_url, referer, dest, progress=None, cancel=None, workers=8,
                 if progress:
                     progress(done, len(segments), size)
                 submit()
-        _remux(ts, dest)
+        (remux or _remux)(ts, dest)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
     os.remove(ts)
     os.remove(mark)
+
+
+def _result(future, cancel):
+    """The segment `future` fetches; a stop request interrupts the wait instead of
+    sitting out a slow segment."""
+    while True:
+        try:
+            data = future.result(timeout=0.5)
+            break
+        except Pending:
+            if cancel.is_set():
+                raise Cancelled from None
+    if cancel.is_set():
+        raise Cancelled
+    return data
 
 
 def _retry_after(error):

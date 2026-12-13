@@ -86,9 +86,11 @@ class Anime {
 }
 
 class Source {
-  Source(this.referer, this.variants);
+  Source(this.referer, this.variants, {this.audio, this.subtitles});
   final String referer;
   final Map<int, String> variants; // height (0 = unknown) -> media playlist URL
+  final String? audio; // the wanted language's own playlist, when the video has no sound
+  final String? subtitles; // English .vtt, for original audio
 }
 
 /// The tallest variant not above [height], else the smallest. 0 means best.
@@ -181,10 +183,10 @@ class Anikoto {
     throw SiteError("Can't reach ${parsed.host}${error == null ? '' : ' (${brief(error)})'}");
   }
 
-  /// Titles with an English dub matching [query], best match first.
+  /// Titles matching [query], dubbed or not, best match first.
   /// The site's own order is loose, so the first few pages are fetched and re-ranked.
   Future<List<Result>> search(String query, {int pages = 3}) async {
-    final params = {'keyword': query, 'language[]': 'dub'};
+    final params = {'keyword': query};
     var page = await _open(Uri.https(mirror, '/filter', params).toString());
     final base = page.url;
     final results = <String, Result>{};
@@ -244,24 +246,25 @@ class Anikoto {
 
   /// A Source per dub server, fastest first: servers resolve in parallel, so one
   /// stalled CDN doesn't hold up the rest. Fails if none resolve.
-  Stream<Source> dubStreams(Anime anime, Episode episode) async* {
+  Stream<Source> dubStreams(Anime anime, Episode episode, {bool dub = true}) async* {
     final servers = await _get(
       Uri.parse('${anime.domain}/ajax/server/list').replace(queryParameters: {'servers': episode.ids}),
     );
-    final dub = html
+    final items = html
         .parseFragment(jsonDecode(servers.body)['result'] as String)
-        .querySelectorAll('div.type[data-type="dub"] li[data-link-id]');
-    if (dub.isEmpty) throw SiteError('No dub server');
+        .querySelectorAll('${dub ? 'div.type[data-type="dub"]' : 'div.type:not([data-type="dub"])'} li[data-link-id]');
+    if (items.isEmpty) throw SiteError(dub ? 'No English audio' : 'No server');
     final results = StreamController<(String, Source?, Object?)>();
-    for (final li in dub) {
+    for (final li in items) {
       final name = li.text.trim();
       _megaplay(
         anime.domain,
         li.attributes['data-link-id']!,
+        dub: dub,
       ).then((stream) => results.add((name, stream, null)), onError: (Object e) => results.add((name, null, e)));
     }
     final errors = <String>[];
-    var left = dub.length;
+    var left = items.length;
     await for (final (name, stream, error) in results.stream) {
       if (stream != null) {
         yield stream;
@@ -270,14 +273,15 @@ class Anikoto {
       }
       if (--left == 0) break;
     }
-    if (errors.length == dub.length) throw SiteError(errors.join('; '));
+    if (errors.length == items.length) throw SiteError(errors.join('; '));
   }
 
   /// The first server offering [height] (0 = any), else the first that resolved.
   /// Tokens expire in ~90s, so call this right before downloading.
-  Future<Source> dubStream(Anime anime, Episode episode, [int height = 0]) async {
+  /// Without [dub]: Japanese audio with English subtitles.
+  Future<Source> dubStream(Anime anime, Episode episode, [int height = 0, bool dub = true]) async {
     Source? fallback;
-    await for (final stream in dubStreams(anime, episode)) {
+    await for (final stream in dubStreams(anime, episode, dub: dub)) {
       if (height <= 0 || stream.variants.containsKey(height)) return stream;
       fallback ??= stream;
     }
@@ -293,7 +297,7 @@ class Anikoto {
     }
   });
 
-  Future<Source> _megaplay(String domain, String linkId) async {
+  Future<Source> _megaplay(String domain, String linkId, {required bool dub}) async {
     final server = await _get(Uri.parse('$domain/ajax/server').replace(queryParameters: {'get': linkId}));
     final embed = (jsonDecode(server.body)['result'] as Map)['url'] as String;
     final embedUri = Uri.parse(embed);
@@ -324,14 +328,33 @@ class Anikoto {
       master = _file(data['sources']);
     }
     final referer = '$origin/';
-    return Source(referer, await _variants(master, referer));
+    return _source(master, referer, dub: dub, subtitles: dub ? null : _englishSubtitles(data['tracks']));
   }
 
-  Future<Map<int, String>> _variants(String master, String referer) async {
+  Future<Source> _source(String master, String referer, {required bool dub, String? subtitles}) async {
     final text = (await http.get(Uri.parse(master), headers: {'referer': referer})).body;
     final variants = parseMaster(text, Uri.parse(master));
-    return variants.isEmpty ? {0: master} : variants;
+    // Some shows carry each language as its own playlist, and the video has no sound at all.
+    final tracks = parseAudio(text, Uri.parse(master));
+    String? audio;
+    if (tracks.isNotEmpty) {
+      final codes = dub ? const ['en', 'eng'] : const ['ja', 'jpn'];
+      audio = tracks.where((t) => codes.contains(t.language)).firstOrNull?.url;
+      if (audio == null) throw SiteError(dub ? 'No English audio' : 'No Japanese audio');
+    }
+    return Source(referer, variants.isEmpty ? {0: master} : variants, audio: audio, subtitles: subtitles);
   }
+}
+
+/// The English dialogue track (.vtt) among the player's captions, if there is one.
+String? _englishSubtitles(dynamic tracks) {
+  if (tracks is! List) return null; // burned into the picture, or none
+  final english = [
+    for (final t in tracks)
+      if (t is Map && t['kind'] == 'captions' && '${t['label']}'.startsWith('English')) t,
+  ];
+  final full = english.where((t) => !'${t['label']}'.contains('Signs')).firstOrNull;
+  return (full ?? english.firstOrNull)?['file'] as String?;
 }
 
 Result? _result(dom.Element item) {

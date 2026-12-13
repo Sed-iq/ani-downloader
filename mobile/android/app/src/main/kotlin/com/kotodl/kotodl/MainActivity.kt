@@ -22,9 +22,10 @@ class MainActivity : FlutterActivity() {
                 "remux" -> {
                     val src = call.argument<String>("src")!!
                     val dest = call.argument<String>("dest")!!
+                    val audio = call.argument<String>("audio")
                     thread(name = "remux") {
                         try {
-                            Remuxer.remux(src, dest)
+                            Remuxer.remux(src, dest, audio)
                             main.post { result.success(dest) }
                         } catch (e: Exception) {
                             main.post { result.error("remux", e.message ?: e.javaClass.simpleName, null) }

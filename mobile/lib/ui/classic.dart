@@ -239,6 +239,55 @@ class ChunkedProgress extends StatelessWidget {
   );
 }
 
+/// Three blocks sliding across the bar, for work with no percentage to show.
+class BusyBar extends StatefulWidget {
+  const BusyBar({super.key, this.height = 18});
+  final double height;
+
+  @override
+  State<BusyBar> createState() => _BusyBarState();
+}
+
+class _BusyBarState extends State<BusyBar> with SingleTickerProviderStateMixin {
+  late final _slide = AnimationController(vsync: this, duration: const Duration(milliseconds: 1100))..repeat();
+
+  @override
+  void dispose() {
+    _slide.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+    height: widget.height,
+    child: Bevel(
+      edge: Edge.sunken,
+      padding: const EdgeInsets.all(1),
+      child: ClipRect(
+        child: CustomPaint(painter: _BusyPainter(_slide), size: Size.infinite),
+      ),
+    ),
+  );
+}
+
+class _BusyPainter extends CustomPainter {
+  _BusyPainter(this.slide) : super(repaint: slide);
+  final Animation<double> slide;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const chunk = 7.0, step = 9.0;
+    final paint = Paint()..color = Win.highlight;
+    final head = slide.value * (size.width + 3 * step);
+    for (var i = 1; i <= 3; i++) {
+      canvas.drawRect(Rect.fromLTWH(head - i * step, 0, chunk, size.height), paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_BusyPainter old) => false;
+}
+
 class _ChunkPainter extends CustomPainter {
   _ChunkPainter(this.value);
   final double value;

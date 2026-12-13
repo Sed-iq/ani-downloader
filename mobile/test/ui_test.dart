@@ -14,12 +14,12 @@ final pages = {
   '/ajax/episode/list/1607': fixture('episodes.json'),
 };
 
-Future<void> pump(WidgetTester tester) async {
+Future<void> pump(WidgetTester tester, [Map<String, String>? site]) async {
   tester.view.physicalSize = const Size(360, 640) * 3; // a small phone
   tester.view.devicePixelRatio = 3;
   addTearDown(tester.view.reset);
   SharedPreferences.setMockInitialValues({});
-  await tester.pumpWidget(MaterialApp(home: SearchPage(site: Anikoto(FakeHttp(pages)))));
+  await tester.pumpWidget(MaterialApp(home: SearchPage(site: Anikoto(FakeHttp(site ?? pages)))));
 }
 
 void main() {
@@ -65,5 +65,27 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('One Punch Man'), findsWidgets);
     expect(find.text('The Strongest Man'), findsOneWidget);
+  });
+
+  testWidgets('an anime without English audio asks before taking the Japanese', (tester) async {
+    final listing = fixture('episodes.json').replaceAll(RegExp(r'data-dub=(\\?")1'), r'data-dub=\"0');
+    await pump(tester, {...pages, '/ajax/episode/list/1607': listing});
+    await tester.enterText(find.byType(TextField), 'https://anikoto.net/watch/one-punch-man-jylym/ep-1');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pumpAndSettle();
+    await tester.tap(find.descendant(of: find.byType(ListView), matching: find.text('One Punch Man')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('This anime has no English audio'), findsOneWidget);
+    await tester.tap(find.text('No'));
+    await tester.pumpAndSettle();
+    expect(find.text('12 episodes  ·  No English audio'), findsOneWidget);
+    expect(find.text('No English\naudio'), findsWidgets);
+
+    await tester.tap(find.text('The Strongest Man'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Yes'));
+    await tester.pumpAndSettle();
+    expect(find.text('Japanese'), findsWidgets);
+    expect(tester.widgetList<ClassicCheck>(find.byType(ClassicCheck)).first.value, isTrue);
   });
 }

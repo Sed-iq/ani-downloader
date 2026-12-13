@@ -50,10 +50,35 @@ class _AnimePageState extends State<AnimePage> {
   void _changed() {
     if (!mounted) return;
     final anime = entry.anime;
-    if (anime != null && _batch == null) _batch = Batch(widget.site, anime);
+    if (anime != null && _batch == null) {
+      _batch = Batch(widget.site, anime);
+      if (anime.episodes.isNotEmpty && !anime.episodes.any((e) => e.dub)) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => _offerOriginal());
+      }
+    }
     final heights = _heights;
     _height = heights.contains(_preferred) ? _preferred : heights.first;
     setState(() {});
+  }
+
+  /// Ask before downloading anything that isn't in English.
+  Future<bool> _offerOriginal() async {
+    if (!mounted) return false;
+    final batch = _batch!;
+    final none = !batch.anime.episodes.any((e) => e.dub);
+    final answer = await showClassicDialog(
+      context,
+      title: 'No English audio',
+      message:
+          '${none ? 'This anime has' : 'This episode has'} no English audio.\n\n'
+          'Download it in Japanese with English subtitles instead?',
+      icon: Icons.help,
+      buttons: const ['Yes', 'No'],
+    );
+    if (answer != 'Yes' || !mounted) return false;
+    batch.allowOriginal();
+    if (none) batch.checkAll(true);
+    return true;
   }
 
   List<int> get _heights => entry.heights.isEmpty ? [0] : entry.heights;
@@ -97,7 +122,9 @@ class _AnimePageState extends State<AnimePage> {
           message: 'No app can play this video.\n\n${row.path}',
         );
       }
-    } else {
+    } else if (batch.available(i)) {
+      batch.toggle(i);
+    } else if (!batch.running && await _offerOriginal()) {
       batch.toggle(i);
     }
   }
@@ -106,7 +133,7 @@ class _AnimePageState extends State<AnimePage> {
     final batch = _batch!, row = batch.rows[i], ep = batch.anime.episodes[i];
     final text = [
       ep.title.isEmpty ? 'Episode ${ep.num}' : ep.title,
-      if (!ep.dub) 'No English dub.',
+      if (!ep.dub) 'No English audio. Japanese with English subtitles is available.',
       if (row.error.isNotEmpty) row.error,
       if (row.path != null) row.path!,
     ].join('\n\n');
@@ -192,7 +219,9 @@ class _AnimePageState extends State<AnimePage> {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  anime == null ? '' : '${anime.episodes.length} episodes  ·  $dub English dub',
+                  anime == null
+                      ? ''
+                      : '${anime.episodes.length} episodes  ·  ${dub == 0 ? 'No English audio' : '$dub English dub'}',
                   style: const TextStyle(fontSize: 13),
                 ),
               ],
@@ -214,10 +243,10 @@ class _AnimePageState extends State<AnimePage> {
     itemExtent: 52,
     itemBuilder: (context, i) {
       final ep = batch.anime.episodes[i], row = batch.rows[i];
-      final enabled = ep.dub;
+      final enabled = batch.available(i);
       final color = enabled ? Win.text : Win.disabled;
       return InkWell(
-        onTap: enabled || row.path != null ? () => _row(i) : null,
+        onTap: () => _row(i),
         onLongPress: () => _details(i),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -242,7 +271,7 @@ class _AnimePageState extends State<AnimePage> {
                 ),
               ),
               const SizedBox(width: 8),
-              SizedBox(width: 92, child: _status(ep, row)),
+              SizedBox(width: 92, child: _status(row, enabled, ep.dub)),
             ],
           ),
         ),
@@ -250,7 +279,16 @@ class _AnimePageState extends State<AnimePage> {
     },
   );
 
-  Widget _status(Episode ep, EpisodeRow row) {
+  Widget _status(EpisodeRow row, bool enabled, bool dub) {
+    if (row.state == RowState.muxing) {
+      return Row(
+        children: [
+          const Expanded(child: BusyBar(height: 16)),
+          const SizedBox(width: 4),
+          Text(row.label, style: const TextStyle(fontSize: 11)),
+        ],
+      );
+    }
     if (row.state == RowState.downloading) {
       return Row(
         children: [
@@ -262,11 +300,15 @@ class _AnimePageState extends State<AnimePage> {
         ],
       );
     }
-    final text = ep.dub ? row.label : 'No dub';
+    final text = !enabled && row.state == RowState.idle
+        ? 'No English\naudio'
+        : !dub && row.state == RowState.idle
+        ? 'Japanese'
+        : row.label;
     final color = switch (row.state) {
       RowState.failed => const Color(0xFFC00000),
       RowState.done => const Color(0xFF006000),
-      _ => ep.dub ? Win.text : Win.disabled,
+      _ => enabled ? Win.text : Win.disabled,
     };
     return Text(
       text,
@@ -277,8 +319,9 @@ class _AnimePageState extends State<AnimePage> {
 
   Widget _controls(Batch? batch) {
     final running = batch?.running ?? false;
-    final hasDub = batch != null && batch.anime.episodes.any((e) => e.dub);
-    final allChecked = hasDub && batch.checked.length == batch.anime.episodes.where((e) => e.dub).length;
+    final available = batch == null ? 0 : List.generate(batch.rows.length, batch.available).where((a) => a).length;
+    final hasAny = available > 0;
+    final allChecked = hasAny && batch!.checked.length == available;
     final heights = _heights;
     return Padding(
       padding: const EdgeInsets.fromLTRB(8, 6, 8, 4),
@@ -294,7 +337,7 @@ class _AnimePageState extends State<AnimePage> {
           ClassicButton(
             label: allChecked ? 'None' : 'All',
             minWidth: 64,
-            onPressed: running || !hasDub ? null : () => batch.checkAll(!allChecked),
+            onPressed: running || !hasAny ? null : () => batch!.checkAll(!allChecked),
           ),
           const SizedBox(width: 6),
           Expanded(
@@ -302,7 +345,7 @@ class _AnimePageState extends State<AnimePage> {
               label: running ? 'Stop' : 'Download',
               bold: true,
               minWidth: 0,
-              onPressed: !hasDub || (batch.stopping) ? null : _download,
+              onPressed: !hasAny || (batch!.stopping) ? null : _download,
             ),
           ),
         ],

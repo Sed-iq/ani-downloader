@@ -10,3 +10,4 @@ task.md
 __pycache__/
 build/
 dist/
+/downloads/

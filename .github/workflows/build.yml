@@ -1,6 +1,6 @@
 name: Build
 
-# Every push builds Linux (.deb), Windows (.zip), macOS (.dmg) and Android (.apk).
+# Every push builds Linux (.deb), Windows (.zip), macOS (.dmg), Android (.apk) and the web server (.tar.gz).
 # Pushes to main publish them as a new release, v<BASE_VERSION>.<run number> (e.g. v1.0.42).
 # A pushed `v*` tag (e.g. v1.2.0) publishes a release under that tag instead.
 # Other branches only build; the files stay in the run's artifacts.
@@ -158,9 +158,34 @@ jobs:
           path: dist/*.apk
           if-no-files-found: error
 
+  web:
+    needs: version
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq ffmpeg
+          python -m pip install -r requirements-web.txt
+      - name: Smoke test
+        run: python packaging/web/smoke.py
+      - name: Package
+        run: packaging/build-web.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: kotodl-web
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
   release:
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
-    needs: [version, linux, windows, macos, android]
+    needs: [version, linux, windows, macos, android, web]
     runs-on: ubuntu-latest
     permissions:
       contents: write

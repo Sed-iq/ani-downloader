@@ -17,6 +17,13 @@ void main() {
 
   Uint8List segment(int i) => Uint8List.fromList(List.filled(1000 + i, 0x40 + i));
 
+  // Three TS packets' worth, the second (the PAT) without its 6 header bytes.
+  final damaged = [
+    0x47, ...List.filled(187, 1), //
+    0xB0, 0x0D, ...List.filled(180, 2),
+    0x47, ...List.filled(187, 3),
+  ];
+
   setUp(() async {
     hits.clear();
     failFirst = {};
@@ -35,6 +42,12 @@ void main() {
         );
       } else if (path == '/media.m3u8') {
         request.response.write('#EXTM3U\n${[for (var i = 0; i < 20; i++) '#EXTINF:1,\nseg-$i.ts'].join('\n')}\n');
+      } else if (path == '/audio.m3u8') {
+        request.response.write('#EXTM3U\n#EXTINF:1,\nseg-30.ts\n#EXTINF:1,\nseg-31.ts\n');
+      } else if (path == '/damaged.m3u8') {
+        request.response.write('#EXTM3U\n#EXTINF:1,\npat.ts\n');
+      } else if (path == '/pat.ts') {
+        request.response.add(damaged);
       } else if (path.startsWith('/seg-')) {
         final i = int.parse(path.substring(5, path.length - 3));
         await gate[path];
@@ -57,8 +70,9 @@ void main() {
   });
 
   String url(String path) => 'http://127.0.0.1:${server.port}$path';
-  Future<String> copyRemux(String ts, String dest) async {
+  Future<String> copyRemux(String ts, String dest, String? audio) async {
     await File(ts).copy(dest);
+    if (audio != null) await File(dest).writeAsBytes(await File(audio).readAsBytes(), mode: FileMode.append);
     return dest;
   }
 
@@ -82,6 +96,34 @@ void main() {
     expect(hits['/seg-5.ts'], 2);
     expect(File('$dest.part.ts').existsSync(), isFalse);
     expect(File('$dest.part.ts.done').existsSync(), isFalse);
+  });
+
+  test('separate audio is fetched after the video, then muxed', () async {
+    final dest = '${dir.path}/ep.mp4';
+    final seen = <(int, int)>[];
+    var muxedAt = -1;
+    await download(
+      url('/media.m3u8'),
+      'https://ref/',
+      dest,
+      audioUrl: url('/audio.m3u8'),
+      remux: copyRemux,
+      progress: (done, total, _) => seen.add((done, total)),
+      muxing: () => muxedAt = seen.length,
+    );
+    expect(File(dest).readAsBytesSync(), [...whole, ...segment(30), ...segment(31)]);
+    expect(seen.last, (22, 22));
+    expect(muxedAt, 22, reason: 'only once both are complete');
+    expect(dir.listSync().map((f) => f.path), [dest]);
+  });
+
+  test("a cut-off program table gets its packet header back", () async {
+    final dest = '${dir.path}/ep.mp4';
+    await download(url('/damaged.m3u8'), 'https://ref/', dest, remux: copyRemux);
+    final saved = File(dest).readAsBytesSync();
+    expect(saved.length, damaged.length + 6);
+    expect([for (var i = 0; i < 3; i++) saved[i * 188]], [0x47, 0x47, 0x47]);
+    expect(saved.sublist(188, 196), [0x47, 0x40, 0x00, 0x10, 0x00, 0x00, 0xB0, 0x0D]);
   });
 
   test('a stopped download resumes where it left off', () async {

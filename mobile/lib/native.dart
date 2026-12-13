@@ -13,13 +13,15 @@ Future<int> sdkInt() async => await _channel.invokeMethod<int>('sdkInt') ?? 0;
 /// The shared storage root, e.g. /storage/emulated/0.
 Future<String> storageRoot() async => await _channel.invokeMethod<String>('storageRoot') ?? '/storage/emulated/0';
 
-/// Remux [ts] into the .mp4 [dest] with MediaMuxer. If the phone can't, the transport
-/// stream is kept next to it as .ts, which video players still open.
-Future<String> remux(String ts, String dest) async {
+/// Remux [ts], plus the [audio] stream if the sound is separate, into the .mp4 [dest] with
+/// MediaMuxer. If the phone can't, a stream with its own sound is kept next to it as .ts,
+/// which video players still open. Separate sound fails instead: that .ts would be silent.
+Future<String> remux(String ts, String dest, String? audio) async {
   var saved = dest;
   try {
-    await _channel.invokeMethod<void>('remux', {'src': ts, 'dest': dest});
+    await _channel.invokeMethod<void>('remux', {'src': ts, 'dest': dest, 'audio': audio});
   } on PlatformException {
+    if (audio != null) rethrow;
     saved = dest.replaceFirst(RegExp(r'\.mp4$'), '.ts');
     await File(ts).rename(saved);
   }

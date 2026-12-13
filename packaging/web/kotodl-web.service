@@ -1,0 +1,18 @@
+# systemd unit for hosts without Docker. Unpack the web package to /opt/kotodl-web, then:
+#   python3 -m venv /opt/kotodl-web/venv && /opt/kotodl-web/venv/bin/pip install -r /opt/kotodl-web/requirements-web.txt
+#   sudo cp kotodl-web.service /etc/systemd/system/ && sudo systemctl enable --now kotodl-web
+[Unit]
+Description=Anikoto Downloader (web)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=kotodl-web
+WorkingDirectory=/opt/kotodl-web
+Environment=KOTODL_HOST=127.0.0.1 KOTODL_PORT=8080 KOTODL_BASE=/anime KOTODL_DATA=/var/lib/kotodl-web
+ExecStart=/opt/kotodl-web/venv/bin/python -m kotodl.web
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

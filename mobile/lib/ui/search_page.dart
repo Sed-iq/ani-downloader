@@ -113,7 +113,7 @@ class _ResultTile extends StatelessWidget {
           : '';
       final meta = [
         if (r.kind.isNotEmpty) r.kind,
-        if (entry.dub.isNotEmpty) 'Dub ${entry.dub}',
+        if (entry.dub.isNotEmpty && entry.dub != '0') 'Dub ${entry.dub}' else 'No English audio',
         if (res.isNotEmpty) res,
       ].join('   ');
       return InkWell(

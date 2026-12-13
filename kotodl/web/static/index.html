@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0a246a">
+<title>Anikoto Downloader</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="app.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<div class="window">
+  <header class="titlebar"><img src="icon.svg" alt="" width="16" height="16"> Anikoto Downloader</header>
+
+  <main class="body">
+    <form class="row" id="search">
+      <input class="field grow" id="query" type="search" placeholder="Anime name or URL" autocomplete="off"
+             enterkeyhint="search" aria-label="Anime name or URL">
+      <button class="button default" id="go" type="submit">Search</button>
+    </form>
+
+    <div class="list" id="results-box">
+      <table id="results">
+        <thead><tr><th>Title</th><th class="kind">Type</th><th class="num">Dub</th><th>Resolutions</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <p class="empty" id="results-empty">Type an anime name and press Search.</p>
+    </div>
+
+    <section id="picked" hidden>
+      <div class="info">
+        <div class="cover"><img id="cover" alt="" referrerpolicy="no-referrer"></div>
+        <div>
+          <div class="name" id="name"></div>
+          <div id="count"></div>
+        </div>
+      </div>
+      <div class="list" id="episodes-box">
+        <table id="episodes">
+          <thead><tr><th class="check"><input type="checkbox" id="all" aria-label="Check all"></th>
+            <th class="num">#</th><th>Title</th><th class="state">Status</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <div class="row controls">
+      <select class="field" id="quality" aria-label="Resolution"><option value="0">Best</option></select>
+      <span class="grow"></span>
+      <button class="button" id="save-all" type="button" hidden>Save all</button>
+      <button class="button" id="start" type="button" disabled>Download</button>
+    </div>
+    <p class="hint">Episodes are prepared on the server, then your browser saves each one as an .mp4 with sound.
+      <span id="keep">Files stay on the server for a few hours, so save them before then.</span></p>
+  </main>
+
+  <footer class="statusbar">
+    <div class="panel grow" id="message">Ready</div>
+    <div class="panel meter"><div class="bar" id="bar"></div></div>
+  </footer>
+</div>
+</body>
+</html>

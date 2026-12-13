@@ -1,0 +1,2 @@
+# The web server only: no Qt. Also needs ffmpeg and ffprobe on PATH.
+anikoto>=8.2

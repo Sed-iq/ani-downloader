@@ -30,30 +30,36 @@ class CancelToken {
 
 const _pngSig = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]; // some CDNs disguise segments as images
 
-/// Turns the finished `.ts` into [dest] (an .mp4). Returns the path actually written:
-/// a platform that can't remux may keep the transport stream instead.
-typedef Remux = Future<String> Function(String ts, String dest);
+/// Turns the finished `.ts` into [dest] (an .mp4), merging in the [audio] `.ts` when the
+/// sound came separately. Returns the path actually written: a platform that can't remux may
+/// keep the transport stream instead.
+typedef Remux = Future<String> Function(String ts, String dest, String? audio);
 
 /// Save the stream at [dest]. [progress] (done, total, bytes) is called after each segment,
-/// bytes counting only what this run fetched. Returns the saved file's path.
+/// bytes counting only what this run fetched. [audioUrl] is the sound's own playlist, if it
+/// has one; its segments count in the same total. [muxing] is called once everything is
+/// fetched. Returns the saved file's path.
 ///
-/// A failed or stopped download leaves `dest.part.ts` behind, and the next call resumes it.
+/// A failed or stopped download leaves its `dest.part*.ts` behind, and the next call resumes it.
 Future<String> download(
   String playlistUrl,
   String referer,
   String dest, {
   required Remux remux,
+  String? audioUrl,
   void Function(int done, int total, int bytes)? progress,
+  void Function()? muxing,
   CancelToken? cancel,
   int workers = 8,
   int retries = 8,
   Http? http,
 }) async {
-  cancel ??= CancelToken();
+  final stop = cancel ?? CancelToken();
   final client = http ?? Http(timeout: const Duration(seconds: 60));
   final headers = {'referer': referer};
-  try {
-    var url = Uri.parse(playlistUrl);
+
+  Future<List<String>> segmentsOf(String playlist) async {
+    var url = Uri.parse(playlist);
     var text = (await client.get(url, headers: headers)).body;
     final variants = parseMaster(text, url);
     if (variants.isNotEmpty) {
@@ -62,32 +68,37 @@ Future<String> download(
     }
     final media = parseMedia(text, url);
     if (media.encrypted) throw SiteError('Encrypted stream not supported');
-    final segments = media.segments;
-    if (segments.isEmpty) throw SiteError('Empty playlist');
+    if (media.segments.isEmpty) throw SiteError('Empty playlist');
+    return media.segments;
+  }
 
-    var finished = false; // set once the write loop ends, so stragglers in the window give up
-    Future<Uint8List> fetch(String segment) async {
-      Uint8List data;
-      for (var attempt = 0; ; attempt++) {
-        if (cancel!.isSet || finished) throw Cancelled();
-        try {
-          data = (await client.get(Uri.parse(segment), headers: headers)).bytes;
-          break;
-        } on Exception catch (e) {
-          if (attempt == retries - 1) rethrow;
-          // Back off, so a rate limit (429) gets time to lift instead of eating every retry.
-          final wait = e is HttpError && (e.status == 429 || e.status == 503) ? 10 : min(1 << attempt, 30);
-          if (await cancel.wait(Duration(seconds: wait))) throw Cancelled();
-        }
+  var finished = false; // set once a write loop ends, so stragglers in its window give up
+  Future<Uint8List> fetch(String segment) async {
+    Uint8List data;
+    for (var attempt = 0; ; attempt++) {
+      if (stop.isSet || finished) throw Cancelled();
+      try {
+        data = (await client.get(Uri.parse(segment), headers: headers)).bytes;
+        break;
+      } on Exception catch (e) {
+        if (attempt == retries - 1) rethrow;
+        // Back off, so a rate limit (429) gets time to lift instead of eating every retry.
+        final wait = e is HttpError && (e.status == 429 || e.status == 503) ? 10 : min(1 << attempt, 30);
+        if (await stop.wait(Duration(seconds: wait))) throw Cancelled();
       }
-      if (_indexOf(data, _pngSig, limit: 1) == 0) {
-        final end = _indexOf(data, const [0x49, 0x45, 0x4E, 0x44]); // IEND
-        if (end != -1) data = Uint8List.sublistView(data, end + 8); // 'IEND' + CRC
-      }
-      return data;
     }
+    if (_indexOf(data, _pngSig, limit: 1) == 0) {
+      final end = _indexOf(data, const [0x49, 0x45, 0x4E, 0x44]); // IEND
+      if (end != -1) data = Uint8List.sublistView(data, end + 8); // 'IEND' + CRC
+    }
+    return _repairPat(data);
+  }
 
-    final ts = '$dest.part.ts', mark = '$dest.part.ts.done';
+  var done = 0, total = 0, size = 0;
+
+  /// Append [segments] to [ts] in order, resuming what an earlier run saved.
+  Future<void> save(List<String> segments, String ts) async {
+    final mark = '$ts.done';
     final (start, offset) = await _resumePoint(ts, mark, segments.length);
     final queue = segments.sublist(start).iterator;
     final pending = Queue<Future<Uint8List>>();
@@ -100,37 +111,65 @@ Future<String> download(
       }
     }
 
+    finished = false;
     for (var i = 0; i < workers * 2; i++) {
       submit(); // bounded window keeps memory flat
     }
-    var done = start, size = 0;
+    var saved = start;
+    done += start;
     final out = await File(ts).open(mode: start > 0 ? FileMode.append : FileMode.write);
     try {
       await out.truncate(offset); // drop a segment half-written when the last run died
       await out.setPosition(offset);
       while (pending.isNotEmpty) {
         final data = await pending.removeFirst();
-        if (cancel.isSet) throw Cancelled();
+        if (stop.isSet) throw Cancelled();
         await out.writeFrom(data);
         await out.flush();
         done += 1;
+        saved += 1;
         size += data.length;
-        await _writeMark(mark, done, segments.length, await out.position());
-        progress?.call(done, segments.length, size);
+        await _writeMark(mark, saved, segments.length, await out.position());
+        progress?.call(done, total, size);
         submit();
       }
     } finally {
       finished = true;
       await out.close();
     }
-    final saved = await remux(ts, dest);
-    for (final leftover in [ts, mark]) {
-      if (leftover != saved && File(leftover).existsSync()) await File(leftover).delete();
+  }
+
+  try {
+    // Both playlists first: their signed URLs expire long before a video finishes.
+    final video = await segmentsOf(playlistUrl);
+    final sound = audioUrl == null ? null : await segmentsOf(audioUrl);
+    total = video.length + (sound?.length ?? 0);
+    final ts = '$dest.part.ts', audio = sound == null ? null : '$dest.part.audio.ts';
+    await save(video, ts);
+    if (sound != null) await save(sound, audio!);
+    muxing?.call();
+    final saved = await remux(ts, dest, audio);
+    for (final leftover in [ts, ?audio]) {
+      for (final file in [leftover, '$leftover.done']) {
+        if (file != saved && File(file).existsSync()) await File(file).delete();
+      }
     }
     return saved;
   } finally {
     if (http == null) client.close();
   }
+}
+
+/// One CDN serves each segment's program table (PAT) with its 6-byte packet header cut off.
+/// ffmpeg copes; Android then doesn't recognise the file at all. Put the header back.
+Uint8List _repairPat(Uint8List data) {
+  if (data.length <= 370 || data[0] != 0x47 || data[188] != 0xB0 || data[189] != 0x0D || data[370] != 0x47) {
+    return data;
+  }
+  return Uint8List(data.length + 6)
+    ..setRange(0, 188, data)
+    ..setRange(188, 194, const [0x47, 0x40, 0x00, 0x10, 0x00, 0x00])
+    ..setRange(194, data.length + 6, data, 188);
 }
 
 /// First index of [needle] in [data], looking at no more than [limit] start positions.

@@ -11,6 +11,7 @@ import 'hls.dart' as hls;
 import 'native.dart' as native;
 import 'site.dart';
 import 'storage.dart';
+import 'subtitles.dart';
 
 const probeAhead = 12, probeWorkers = 4; // top results whose resolutions are checked unasked
 
@@ -95,16 +96,15 @@ class Search extends ChangeNotifier {
       final anime = entry.anime ??= await site.anime(entry.result.url);
       entry.changed();
       if (entry.poster == null && anime.poster != null) unawaited(_poster(entry, anime.poster!));
-      final first = anime.episodes.where((e) => e.dub).firstOrNull;
+      final dubbed = anime.episodes.where((e) => e.dub).firstOrNull;
+      final first = dubbed ?? anime.episodes.firstOrNull;
       if (first == null) {
-        entry
-          ..error = 'No English dub'
-          ..done = true;
+        entry.done = true;
         return;
       }
       final heights = <int>{};
       try {
-        await for (final source in site.dubStreams(anime, first)) {
+        await for (final source in site.dubStreams(anime, first, dub: dubbed != null)) {
           heights.addAll(source.variants.keys); // servers can offer different sets
           entry
             ..heights = (heights.toList()..sort((a, b) => b - a))
@@ -132,7 +132,7 @@ class Search extends ChangeNotifier {
   }
 }
 
-enum RowState { idle, queued, resolving, downloading, done, failed, stopped }
+enum RowState { idle, queued, resolving, downloading, muxing, done, failed, stopped }
 
 class EpisodeRow {
   RowState state = RowState.idle;
@@ -145,6 +145,7 @@ class EpisodeRow {
     RowState.queued => 'Queued',
     RowState.resolving => 'Resolving…',
     RowState.downloading => '${(progress * 100).floor()}%',
+    RowState.muxing => 'Muxing…',
     RowState.done => 'Done',
     RowState.failed => 'Failed',
     RowState.stopped => 'Stopped',
@@ -165,6 +166,16 @@ class Batch extends ChangeNotifier {
   final Anime anime;
   final List<EpisodeRow> rows;
   late Set<int> checked;
+
+  /// Whether episodes without English audio may be downloaded, as Japanese with subtitles.
+  bool original = false;
+  bool available(int i) => original || anime.episodes[i].dub;
+
+  void allowOriginal() {
+    original = true;
+    notifyListeners();
+  }
+
   hls.CancelToken? _cancel;
   String message = 'Ready';
   double? overall; // 0-1 while running
@@ -188,7 +199,7 @@ class Batch extends ChangeNotifier {
   }
 
   void toggle(int i) {
-    if (running || !anime.episodes[i].dub) return;
+    if (running || !available(i)) return;
     checked.contains(i) ? checked.remove(i) : checked.add(i);
     notifyListeners();
   }
@@ -197,8 +208,8 @@ class Batch extends ChangeNotifier {
     if (running) return;
     checked = on
         ? {
-            for (final (i, e) in anime.episodes.indexed)
-              if (e.dub) i,
+            for (var i = 0; i < anime.episodes.length; i++)
+              if (available(i)) i,
           }
         : {};
     notifyListeners();
@@ -248,8 +259,8 @@ class Batch extends ChangeNotifier {
   Future<void> start(int height) async {
     if (running) return;
     final jobs = [
-      for (final (i, e) in anime.episodes.indexed)
-        if (e.dub && checked.contains(i)) i,
+      for (var i = 0; i < anime.episodes.length; i++)
+        if (available(i) && checked.contains(i)) i,
     ];
     if (jobs.isEmpty) {
       message = 'Nothing checked';
@@ -298,15 +309,27 @@ class Batch extends ChangeNotifier {
       _overall(n, jobs.length, 0, 0);
       var started = DateTime.now();
       try {
-        final source = await site.dubStream(anime, ep, height);
+        final source = await site.dubStream(anime, ep, height, ep.dub);
+        // Fetched first: an episode in Japanese is no use saved without its subtitles.
+        final vtt = source.subtitles;
+        final subtitles = vtt == null
+            ? null
+            : vttToSrt((await site.http.get(Uri.parse(vtt), headers: {'referer': source.referer})).body);
         started = DateTime.now(); // speed excludes resolving
         var shown = -1;
         row.path = await hls.download(
           pickVariant(source.variants, height),
           source.referer,
           '$dir/${_name(ep)}.mp4',
+          audioUrl: source.audio,
           remux: native.remux,
           cancel: cancel,
+          muxing: () {
+            row.state = RowState.muxing;
+            message = 'Episode ${n + 1} of ${jobs.length}  ·  Muxing…';
+            notifyListeners();
+            unawaited(native.serviceUpdate('${anime.title}: muxing episode ${n + 1}').catchError((_) {}));
+          },
           progress: (done, total, bytes) {
             final percent = done * 100 ~/ total;
             if (percent == shown) return;
@@ -318,6 +341,7 @@ class Batch extends ChangeNotifier {
             _overall(n, jobs.length, done / total, bytes / (seconds > 0.001 ? seconds : 0.001));
           },
         );
+        if (subtitles != null) await File('$dir/${_name(ep)}.srt').writeAsString(subtitles);
         row.state = RowState.done;
         saved++;
       } on hls.Cancelled {

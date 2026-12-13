@@ -11,10 +11,18 @@ import 'package:kotodl/hls.dart';
 import 'package:kotodl/m3u8.dart';
 import 'package:kotodl/site.dart';
 
-Future<String> ffmpegRemux(String ts, String dest) async {
+Future<String> ffmpegRemux(String ts, String dest, String? audio) async {
   final r = await Process.run('ffmpeg', [
     '-nostdin', '-loglevel', 'error', '-y', '-i', ts, //
-    '-c', 'copy', '-bsf:a', 'aac_adtstoasc', '-movflags', '+faststart', '-f', 'mp4', dest,
+    '-c',
+    'copy',
+    '-bsf:a',
+    'aac_adtstoasc',
+    '-movflags',
+    '+faststart',
+    '-f',
+    'mp4',
+    dest,
   ]);
   if (r.exitCode != 0) throw Exception(r.stderr);
   return dest;
@@ -59,7 +67,13 @@ void main() {
       expect(saved, dest);
       expect(last, 6);
       final probe = await Process.run('ffprobe', [
-        '-v', 'error', '-show_entries', 'stream=codec_type:format=duration', '-of', 'csv=p=0', dest, //
+        '-v',
+        'error',
+        '-show_entries',
+        'stream=codec_type:format=duration',
+        '-of',
+        'csv=p=0',
+        dest, //
       ]);
       final out = probe.stdout as String;
       // ignore: avoid_print
