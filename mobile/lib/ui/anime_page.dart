@@ -53,7 +53,10 @@ class _AnimePageState extends State<AnimePage> {
     if (anime != null && _batch == null) {
       _batch = Batch(widget.site, anime);
       if (anime.episodes.isNotEmpty && !anime.episodes.any((e) => e.dub)) {
-        WidgetsBinding.instance.addPostFrameCallback((_) => _offerOriginal());
+        // Saying yes on opening ticks every episode, as dubbed shows start.
+        WidgetsBinding.instance.addPostFrameCallback((_) async {
+          if (await _offerOriginal()) _batch!.checkAll(true);
+        });
       }
     }
     final heights = _heights;
@@ -77,7 +80,6 @@ class _AnimePageState extends State<AnimePage> {
     );
     if (answer != 'Yes' || !mounted) return false;
     batch.allowOriginal();
-    if (none) batch.checkAll(true);
     return true;
   }
 
