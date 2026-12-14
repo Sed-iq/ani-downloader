@@ -36,6 +36,12 @@ void main() {
     expect(find.text('12 episodes  ·  12 English dub'), findsOneWidget);
     expect(find.text('The Strongest Man'), findsOneWidget);
     expect(find.text('Best'), findsOneWidget, reason: 'no resolutions found, so the server picks');
+    await tester.tap(find.text('1').last); // the episodes-at-once box, below the list
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(PopupMenuItem<int>, '6'), findsNothing);
+    await tester.tap(find.widgetWithText(PopupMenuItem<int>, '5'));
+    await tester.pumpAndSettle();
+    expect((await SharedPreferences.getInstance()).getInt('parallel'), 5);
 
     ClassicCheck check(int i) => tester.widgetList<ClassicCheck>(find.byType(ClassicCheck)).elementAt(i);
     expect(check(0).value, isTrue, reason: 'every dubbed episode starts checked');

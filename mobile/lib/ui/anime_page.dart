@@ -26,6 +26,7 @@ class _AnimePageState extends State<AnimePage> {
   Batch? _batch;
   int _height = 0; // 0 = best
   int _preferred = 0; // the last resolution picked, remembered across runs
+  int _parallel = 1; // episodes downloading at once, remembered too
 
   Entry get entry => widget.entry;
 
@@ -35,6 +36,7 @@ class _AnimePageState extends State<AnimePage> {
     entry.addListener(_changed);
     SharedPreferences.getInstance().then((prefs) {
       _preferred = prefs.getInt('quality') ?? 0;
+      _parallel = (prefs.getInt('parallel') ?? 1).clamp(1, maxParallel);
       _changed();
     });
     _changed();
@@ -90,6 +92,11 @@ class _AnimePageState extends State<AnimePage> {
     (await SharedPreferences.getInstance()).setInt('quality', height);
   }
 
+  Future<void> _pickParallel(int count) async {
+    setState(() => _parallel = count);
+    (await SharedPreferences.getInstance()).setInt('parallel', count);
+  }
+
   Future<void> _download() async {
     final batch = _batch!;
     if (batch.running) {
@@ -109,7 +116,7 @@ class _AnimePageState extends State<AnimePage> {
       await openAppSettings();
       return;
     }
-    await batch.start(_height);
+    await batch.start(_height, parallel: _parallel);
   }
 
   Future<void> _row(int i) async {
@@ -327,28 +334,44 @@ class _AnimePageState extends State<AnimePage> {
     final heights = _heights;
     return Padding(
       padding: const EdgeInsets.fromLTRB(8, 6, 8, 4),
-      child: Row(
+      child: Column(
         children: [
-          ClassicCombo<int>(
-            values: heights,
-            labels: heights.map(qualityName).toList(),
-            value: _height,
-            onChanged: running || batch == null ? null : _pick,
+          Row(
+            children: [
+              const Expanded(child: Text('Episodes at once', style: TextStyle(fontSize: 14))),
+              ClassicCombo<int>(
+                values: [for (var n = 1; n <= maxParallel; n++) n],
+                labels: [for (var n = 1; n <= maxParallel; n++) '$n'],
+                value: _parallel,
+                onChanged: running || batch == null ? null : _pickParallel,
+              ),
+            ],
           ),
-          const SizedBox(width: 6),
-          ClassicButton(
-            label: allChecked ? 'None' : 'All',
-            minWidth: 64,
-            onPressed: running || !hasAny ? null : () => batch!.checkAll(!allChecked),
-          ),
-          const SizedBox(width: 6),
-          Expanded(
-            child: ClassicButton(
-              label: running ? 'Stop' : 'Download',
-              bold: true,
-              minWidth: 0,
-              onPressed: !hasAny || (batch!.stopping) ? null : _download,
-            ),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              ClassicCombo<int>(
+                values: heights,
+                labels: heights.map(qualityName).toList(),
+                value: _height,
+                onChanged: running || batch == null ? null : _pick,
+              ),
+              const SizedBox(width: 6),
+              ClassicButton(
+                label: allChecked ? 'None' : 'All',
+                minWidth: 64,
+                onPressed: running || !hasAny ? null : () => batch!.checkAll(!allChecked),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: ClassicButton(
+                  label: running ? 'Stop' : 'Download',
+                  bold: true,
+                  minWidth: 0,
+                  onPressed: !hasAny || (batch!.stopping) ? null : _download,
+                ),
+              ),
+            ],
           ),
         ],
       ),

@@ -14,6 +14,41 @@ import 'storage.dart';
 import 'subtitles.dart';
 
 const probeAhead = 12, probeWorkers = 4; // top results whose resolutions are checked unasked
+const maxParallel = 5; // episodes downloading at once
+
+/// Run [job] for each of [items] in order, with at most [limit] of them holding a slot. A job
+/// may give its slot up early by calling `release`, so the next starts while it finishes;
+/// otherwise the slot is freed when it ends. Nothing new starts once [stopped] says so.
+/// Returns when every started job has ended.
+Future<void> pipeline<T>(
+  Iterable<T> items,
+  int limit,
+  Future<void> Function(T item, void Function() release) job, {
+  bool Function()? stopped,
+}) async {
+  var free = limit;
+  Completer<void>? freed;
+  final started = <Future<void>>[];
+  for (final item in items) {
+    while (free == 0) {
+      await (freed = Completer<void>()).future;
+    }
+    if (stopped?.call() ?? false) break;
+    free--;
+    var held = true;
+    void release() {
+      if (!held) return;
+      held = false;
+      free++;
+      if (freed?.isCompleted == false) freed!.complete();
+    }
+
+    final running = job(item, release).whenComplete(release);
+    running.ignore(); // an error surfaces from the wait below
+    started.add(running);
+  }
+  await Future.wait(started);
+}
 
 String qualityName(int height) => height > 0 ? '${height}p' : 'Best';
 
@@ -256,7 +291,8 @@ class Batch extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> start(int height) async {
+  /// Save the checked episodes, [parallel] of them downloading at a time.
+  Future<void> start(int height, {int parallel = 1}) async {
     if (running) return;
     final jobs = [
       for (var i = 0; i < anime.episodes.length; i++)
@@ -271,6 +307,7 @@ class Batch extends ChangeNotifier {
     for (final i in jobs) {
       rows[i]
         ..state = RowState.queued
+        ..progress = 0
         ..error = '';
     }
     overall = 0;
@@ -293,8 +330,8 @@ class Batch extends ChangeNotifier {
     } catch (_) {} // no service: the batch still runs while the app is open
 
     var saved = 0, failed = 0;
-    for (final (n, i) in jobs.indexed) {
-      if (cancel.isSet) break;
+    final speeds = <int, double>{}; // bytes a second, for each episode being fetched
+    await pipeline(jobs, parallel.clamp(1, maxParallel), (i, release) async {
       final ep = anime.episodes[i], row = rows[i];
       final existing = _existing(dir, ep);
       if (existing != null) {
@@ -303,11 +340,10 @@ class Batch extends ChangeNotifier {
           ..state = RowState.done
           ..path = existing;
         notifyListeners();
-        continue;
+        return;
       }
       row.state = RowState.resolving;
-      _overall(n, jobs.length, 0, 0);
-      var started = DateTime.now();
+      _report(jobs, speeds);
       try {
         final source = await site.dubStream(anime, ep, height, ep.dub);
         // Fetched first: an episode in Japanese is no use saved without its subtitles.
@@ -315,7 +351,7 @@ class Batch extends ChangeNotifier {
         final subtitles = vtt == null
             ? null
             : vttToSrt((await site.http.get(Uri.parse(vtt), headers: {'referer': source.referer})).body);
-        started = DateTime.now(); // speed excludes resolving
+        final started = DateTime.now(); // speed excludes resolving
         var shown = -1;
         row.path = await hls.download(
           pickVariant(source.variants, height),
@@ -326,9 +362,9 @@ class Batch extends ChangeNotifier {
           cancel: cancel,
           muxing: () {
             row.state = RowState.muxing;
-            message = 'Episode ${n + 1} of ${jobs.length}  ·  Muxing…';
-            notifyListeners();
-            unawaited(native.serviceUpdate('${anime.title}: muxing episode ${n + 1}').catchError((_) {}));
+            speeds.remove(i);
+            release(); // the next episode downloads while this one muxes
+            _report(jobs, speeds);
           },
           progress: (done, total, bytes) {
             final percent = done * 100 ~/ total;
@@ -338,27 +374,26 @@ class Batch extends ChangeNotifier {
               ..state = RowState.downloading
               ..progress = done / total;
             final seconds = DateTime.now().difference(started).inMilliseconds / 1000;
-            _overall(n, jobs.length, done / total, bytes / (seconds > 0.001 ? seconds : 0.001));
+            speeds[i] = bytes / (seconds > 0.001 ? seconds : 0.001);
+            _report(jobs, speeds);
           },
         );
         if (subtitles != null) await File('$dir/${_name(ep)}.srt').writeAsString(subtitles);
         row.state = RowState.done;
         saved++;
-      } on hls.Cancelled {
-        row.state = RowState.stopped;
-        break;
       } catch (e) {
-        if (cancel.isSet) {
+        if (e is hls.Cancelled || cancel.isSet) {
           row.state = RowState.stopped;
-          break;
+        } else {
+          failed++;
+          row
+            ..state = RowState.failed
+            ..error = brief(e);
         }
-        failed++;
-        row
-          ..state = RowState.failed
-          ..error = brief(e);
       }
-      notifyListeners();
-    }
+      speeds.remove(i);
+      _report(jobs, speeds);
+    }, stopped: () => cancel.isSet);
 
     for (final row in rows) {
       if (row.state == RowState.queued) row.state = RowState.idle;
@@ -376,13 +411,41 @@ class Batch extends ChangeNotifier {
     } catch (_) {}
   }
 
-  void _overall(int n, int total, double fraction, double speed) {
-    overall = (n + fraction) / total;
-    final rate = speed > 0 ? '  ·  ${(speed / 1e6).toStringAsFixed(1)} MB/s' : '';
-    message = 'Episode ${n + 1} of $total$rate';
+  /// The status bar and notification for a running batch.
+  void _report(List<int> jobs, Map<int, double> speeds) {
+    var finished = 0, muxing = 0, fetching = 0;
+    var sum = 0.0;
+    for (final i in jobs) {
+      final row = rows[i];
+      switch (row.state) {
+        case RowState.done || RowState.failed:
+          finished++;
+          sum += 1;
+        case RowState.muxing:
+          muxing++;
+          sum += 1;
+        case RowState.resolving || RowState.downloading:
+          fetching++;
+          sum += row.progress;
+        default:
+          break;
+      }
+    }
+    overall = sum / jobs.length;
+    final speed = speeds.values.fold(0.0, (a, b) => a + b);
+    if (!stopping) {
+      message = [
+        '$finished of ${jobs.length} done',
+        if (fetching > 1) '$fetching downloading',
+        if (muxing > 0) '$muxing muxing',
+        if (speed > 0) '${(speed / 1e6).toStringAsFixed(1)} MB/s',
+      ].join('  ·  ');
+    }
     notifyListeners();
     unawaited(
-      native.serviceUpdate('${anime.title}: episode ${n + 1} of $total', (overall! * 1000).round()).catchError((_) {}),
+      native
+          .serviceUpdate('${anime.title}: $finished of ${jobs.length} done', (overall! * 1000).round())
+          .catchError((_) {}),
     );
   }
 }
