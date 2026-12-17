@@ -32,6 +32,10 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                 }
+                "background" -> {
+                    moveTaskToBack(true)
+                    result.success(null)
+                }
                 "scan" -> {
                     MediaScannerConnection.scanFile(applicationContext, arrayOf(call.argument<String>("path")!!), null, null)
                     result.success(null)

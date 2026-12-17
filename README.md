@@ -2,7 +2,7 @@
 
 Bulk-download the English dub of an Anikoto series through a classic Windows 2000 style window.
 
-Type an anime name (or paste a watch URL) and press **Search**. Results show each title's type, dubbed episode count and available resolutions; the best match is picked for you. Leave the episodes you want checked, pick a resolution and a folder, then press **Download**.
+Type an anime name (or paste a watch URL) and press **Search**. The app opens on a grid of popular dubbed anime, and search results show in the same grid: three covers across in a narrow window, more when it is wider. Click a cover to open it; hold or right-click to enlarge it. Each anime screen shows the estimated size per episode and for the checked episodes before you press **Download**. Downloads run in the background, several anime at once, and the Downloads screen shows their progress. On an anime screen, leave the episodes you want checked, pick a resolution and a folder, then press **Download**.
 
 ## Run
 
@@ -30,6 +30,7 @@ CI (`.github/workflows/build.yml`) builds every push for Linux (`.deb`), Windows
 
 - On first launch it asks for storage access ("All files access" on Android 11+), then creates `Anikoto Downloader/` at the root of the phone's storage. Each anime gets its own folder: `Anikoto Downloader/<Anime>/<Anime> - <ep> - <title>.mp4`.
 - Downloads keep running with the screen off; progress shows in a notification.
+- Tap a cover to open it, long-press to enlarge it. Pressing Back on the first screen while something is downloading puts the app away, and the downloads carry on.
 - Segments are remuxed to `.mp4` with Android's MediaMuxer, so there is no ffmpeg in the APK. If a phone can't remux a stream, the episode is kept as `.ts`, which video players still open.
 - Tap a finished episode to play it, long-press any episode for details.
 - Known issue: some users report downloaded episodes with no sound. The streams do carry AAC audio (the desktop and web builds save it fine), so the loss happens in the on-phone MediaMuxer remux (`Remuxer.kt`). Not fixed yet.

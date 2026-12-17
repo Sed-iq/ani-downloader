@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kotodl/site.dart';
 import 'package:kotodl/ui/classic.dart';
+import 'package:kotodl/ui/grid.dart';
 import 'package:kotodl/ui/search_page.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -20,9 +21,32 @@ Future<void> pump(WidgetTester tester, [Map<String, String>? site]) async {
   addTearDown(tester.view.reset);
   SharedPreferences.setMockInitialValues({});
   await tester.pumpWidget(MaterialApp(home: SearchPage(site: Anikoto(FakeHttp(site ?? pages)))));
+  await tester.pumpAndSettle(); // the welcome picks
 }
 
 void main() {
+  testWidgets('the app opens on a grid of picks, three across on a phone', (tester) async {
+    await pump(tester);
+    expect(find.text('Welcome! Search, or pick one of these.'), findsOneWidget);
+    final tops = [for (var i = 0; i < 4; i++) tester.getTopLeft(find.byType(AnimeCard).at(i)).dy];
+    expect(tops.take(3).toSet(), hasLength(1));
+    expect(tops[3], greaterThan(tops[0]));
+
+    tester.view.physicalSize = const Size(1200, 800) * 3;
+    await tester.pumpAndSettle();
+    final row = tester.getTopLeft(find.byType(AnimeCard).first).dy;
+    final across = tester
+        .widgetList(find.byType(AnimeCard))
+        .indexed
+        .where((e) => tester.getTopLeft(find.byType(AnimeCard).at(e.$1)).dy == row)
+        .length;
+    expect(across, greaterThan(5));
+
+    await tester.tap(find.bySemanticsLabel('Downloads'));
+    await tester.pumpAndSettle();
+    expect(find.text('Nothing downloading yet.'), findsOneWidget);
+  });
+
   testWidgets('search, open a title, pick episodes', (tester) async {
     await pump(tester);
     await tester.enterText(find.byType(TextField), 'one punch man');
@@ -67,7 +91,7 @@ void main() {
     await tester.pumpAndSettle();
     // The probe loads it straight away, and the row takes the anime's title.
     expect(find.textContaining('https://'), findsOneWidget, reason: 'only the search field');
-    await tester.tap(find.descendant(of: find.byType(ListView), matching: find.text('One Punch Man')));
+    await tester.tap(find.descendant(of: find.byType(AnimeGrid), matching: find.text('One Punch Man')));
     await tester.pumpAndSettle();
     expect(find.text('One Punch Man'), findsWidgets);
     expect(find.text('The Strongest Man'), findsOneWidget);
@@ -79,7 +103,7 @@ void main() {
     await tester.enterText(find.byType(TextField), 'https://anikoto.net/watch/one-punch-man-jylym/ep-1');
     await tester.testTextInput.receiveAction(TextInputAction.search);
     await tester.pumpAndSettle();
-    await tester.tap(find.descendant(of: find.byType(ListView), matching: find.text('One Punch Man')));
+    await tester.tap(find.descendant(of: find.byType(AnimeGrid), matching: find.text('One Punch Man')));
     await tester.pumpAndSettle();
     expect(find.textContaining('This anime has no English audio'), findsOneWidget);
     await tester.tap(find.text('No'));

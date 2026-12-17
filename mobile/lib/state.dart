@@ -4,6 +4,7 @@ library;
 
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
@@ -52,6 +53,92 @@ Future<void> pipeline<T>(
 
 String qualityName(int height) => height > 0 ? '${height}p' : 'Best';
 
+String sizeName(int bytes) =>
+    bytes >= 1000000000 ? '${(bytes / 1e9).toStringAsFixed(1)} GB' : '${max(1, (bytes / 1e6).round())} MB';
+
+/// A limit shared by every batch, so many anime at once don't mean dozens of downloads.
+class Slots {
+  Slots(this._free);
+  int _free;
+  final _queue = <Completer<bool>>[];
+
+  /// Wait for a slot. False if [cancel] came first.
+  Future<bool> acquire(hls.CancelToken cancel) {
+    if (cancel.isSet) return Future.value(false);
+    if (_free > 0) {
+      _free--;
+      return Future.value(true);
+    }
+    final turn = Completer<bool>();
+    _queue.add(turn);
+    cancel.whenSet.then((_) {
+      if (_queue.remove(turn)) turn.complete(false);
+    });
+    return turn.future;
+  }
+
+  void release() => _queue.isEmpty ? _free++ : _queue.removeAt(0).complete(true);
+}
+
+/// Every anime's batch. They belong here rather than to a screen, so downloads carry on
+/// while the user browses, and they share one foreground service.
+class Downloads extends ChangeNotifier {
+  final slots = Slots(maxParallel);
+  final _batches = <String, Batch>{};
+  bool _serving = false;
+
+  /// The same anime keeps one batch, whichever mirror or episode link led to it.
+  static String _key(String url) =>
+      Uri.parse(url.contains('://') ? url : 'https://$url').path.replaceFirst(RegExp(r'/ep-[^/]*$'), '');
+
+  /// The batch for the anime at [url], made on first use.
+  Batch batch(Anikoto site, Anime anime, String url) {
+    final key = _key(url);
+    final old = _batches[key];
+    if (old != null && (old.running || old.started)) return old..refresh();
+    final batch = Batch(site, anime, hub: this);
+    batch.addListener(() {
+      if (batch.started) notifyListeners();
+    });
+    return _batches[key] = batch;
+  }
+
+  /// Batches that were started, newest first.
+  List<Batch> get started => _batches.values.where((b) => b.started).toList().reversed.toList();
+  List<Batch> get running => _batches.values.where((b) => b.running).toList();
+
+  void clearFinished() {
+    _batches.removeWhere((_, b) => b.started && !b.running);
+    notifyListeners();
+  }
+
+  Future<void> _serve() async {
+    if (_serving) return;
+    _serving = true;
+    try {
+      await native.serviceStart('Starting…');
+    } catch (_) {} // no service: batches still run while the app is open
+  }
+
+  void _report() {
+    final busy = running;
+    if (busy.isEmpty) return;
+    final total = busy.fold(0.0, (sum, b) => sum + (b.overall ?? 0)) / busy.length;
+    final text = busy.length == 1
+        ? '${busy.first.anime.title}: ${busy.first.finished} of ${busy.first.total} done'
+        : 'Downloading ${busy.length} anime';
+    unawaited(native.serviceUpdate(text, (total * 1000).round()).catchError((_) {}));
+  }
+
+  Future<void> _ended(String summary) async {
+    if (running.isNotEmpty) return _report();
+    _serving = false;
+    try {
+      await native.serviceStop(summary);
+    } catch (_) {}
+  }
+}
+
 /// A search result and what has been learned about it so far.
 class Entry extends ChangeNotifier {
   Entry(this.result);
@@ -62,6 +149,7 @@ class Entry extends ChangeNotifier {
   String error = '';
   bool queued = false; // waiting in the background probe
   bool loading = false, done = false;
+  bool _posterAsked = false;
 
   String get title => anime?.title ?? result.title;
   String get dub => result.dub.isNotEmpty ? result.dub : '${anime?.episodes.where((e) => e.dub).length ?? ''}';
@@ -75,11 +163,44 @@ class Search extends ChangeNotifier {
   int _gen = 0; // bumped by every search, so late answers to an older one are dropped
   List<Entry> entries = [];
   bool busy = false;
+  bool welcome = false; // showing the random picks rather than a search
   String message = 'Ready';
+
+  /// Random anime to fill the first screen.
+  Future<void> browse() async {
+    if (busy) return;
+    final gen = ++_gen;
+    entries = [];
+    busy = welcome = true;
+    message = 'Finding something to watch…';
+    notifyListeners();
+    List<Result> results = [];
+    String? error;
+    try {
+      results = await site.browse();
+    } catch (e) {
+      error = brief(e);
+    }
+    if (gen != _gen) return;
+    busy = false;
+    entries = [for (final r in results) Entry(r)];
+    message = error ?? 'Welcome! Search, or pick one of these.';
+    notifyListeners();
+  }
+
+  /// Fetch a result's cover, once.
+  void poster(Entry entry) {
+    final url = entry.result.poster;
+    if (url == null || entry.poster != null || entry._posterAsked) return;
+    entry._posterAsked = true;
+    unawaited(_poster(entry, url));
+  }
 
   Future<void> search(String text) async {
     text = text.trim();
-    if (text.isEmpty || busy) return;
+    if (busy) return;
+    if (text.isEmpty) return browse(); // an empty box goes back to the welcome picks
+    welcome = false;
     final gen = ++_gen;
     entries = [];
     busy = true;
@@ -126,8 +247,7 @@ class Search extends ChangeNotifier {
       ..error = ''
       ..changed();
     try {
-      final url = entry.result.poster;
-      if (url != null && entry.poster == null) unawaited(_poster(entry, url));
+      poster(entry);
       final anime = entry.anime ??= await site.anime(entry.result.url);
       entry.changed();
       if (entry.poster == null && anime.poster != null) unawaited(_poster(entry, anime.poster!));
@@ -173,6 +293,7 @@ class EpisodeRow {
   RowState state = RowState.idle;
   double progress = 0;
   String? path; // saved file
+  int bytes = 0; // its size
   String error = '';
 
   String get label => switch (state) {
@@ -189,7 +310,7 @@ class EpisodeRow {
 
 /// One anime's episode list and the batch downloading it.
 class Batch extends ChangeNotifier {
-  Batch(this.site, this.anime) : rows = [for (final _ in anime.episodes) EpisodeRow()] {
+  Batch(this.site, this.anime, {required this.hub}) : rows = [for (final _ in anime.episodes) EpisodeRow()] {
     checked = {
       for (final (i, e) in anime.episodes.indexed)
         if (e.dub) i,
@@ -199,8 +320,43 @@ class Batch extends ChangeNotifier {
 
   final Anikoto site;
   final Anime anime;
+  final Downloads hub;
   final List<EpisodeRow> rows;
   late Set<int> checked;
+  Entry? entry; // what the anime's screen needs, to reopen it from Downloads
+  bool started = false; // listed under Downloads
+  int height = 0; // of the batch last started
+  int finished = 0, total = 0; // episodes of that batch
+
+  /// Estimated bytes per episode, by resolution.
+  final sizes = <int, int>{};
+  final _sizing = <int>{};
+  bool sizing(int height) => _sizing.contains(height);
+
+  Future<void> estimate(int height) async {
+    if (sizes.containsKey(height) || _sizing.contains(height)) return;
+    final episode = anime.episodes.where((e) => e.dub).firstOrNull ?? anime.episodes.firstOrNull;
+    if (episode == null) return;
+    _sizing.add(height);
+    notifyListeners();
+    try {
+      sizes[height] = await site.episodeSize(anime, episode, height, dub: episode.dub);
+    } catch (_) {} // no estimate; asked again next time
+    _sizing.remove(height);
+    notifyListeners();
+  }
+
+  /// Forget saved episodes whose file has since been deleted.
+  void refresh() {
+    for (final row in rows) {
+      if (row.state == RowState.done && row.path != null && !File(row.path!).existsSync()) {
+        row
+          ..state = RowState.idle
+          ..path = null
+          ..bytes = 0;
+      }
+    }
+  }
 
   /// Whether episodes without English audio may be downloaded, as Japanese with subtitles.
   bool original = false;
@@ -218,20 +374,6 @@ class Batch extends ChangeNotifier {
 
   bool get running => _cancel != null;
   bool get stopping => _cancel?.isSet ?? false;
-
-  // The page can close while a stopped batch is still winding down.
-  bool _disposed = false;
-
-  @override
-  void dispose() {
-    _disposed = true;
-    super.dispose();
-  }
-
-  @override
-  void notifyListeners() {
-    if (!_disposed) super.notifyListeners();
-  }
 
   void toggle(int i) {
     if (running || !available(i)) return;
@@ -277,7 +419,8 @@ class Batch extends ChangeNotifier {
         if (path != null && rows[i].state == RowState.idle) {
           rows[i]
             ..state = RowState.done
-            ..path = path;
+            ..path = path
+            ..bytes = File(path).lengthSync();
           checked.remove(i);
         }
       }
@@ -304,6 +447,10 @@ class Batch extends ChangeNotifier {
       return;
     }
     final cancel = _cancel = hls.CancelToken();
+    started = true;
+    this.height = height;
+    finished = 0;
+    total = jobs.length;
     for (final i in jobs) {
       rows[i]
         ..state = RowState.queued
@@ -325,9 +472,7 @@ class Batch extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    try {
-      await native.serviceStart('Starting…');
-    } catch (_) {} // no service: the batch still runs while the app is open
+    await hub._serve();
 
     var saved = 0, failed = 0;
     final speeds = <int, double>{}; // bytes a second, for each episode being fetched
@@ -336,12 +481,25 @@ class Batch extends ChangeNotifier {
       final existing = _existing(dir, ep);
       if (existing != null) {
         saved++;
+        finished++;
         row
           ..state = RowState.done
-          ..path = existing;
+          ..path = existing
+          ..bytes = File(existing).lengthSync();
         notifyListeners();
         return;
       }
+      if (!await hub.slots.acquire(cancel)) {
+        row.state = RowState.stopped;
+        return;
+      }
+      var held = true;
+      void free() {
+        if (!held) return;
+        held = false;
+        hub.slots.release();
+      }
+
       row.state = RowState.resolving;
       _report(jobs, speeds);
       try {
@@ -351,7 +509,7 @@ class Batch extends ChangeNotifier {
         final subtitles = vtt == null
             ? null
             : vttToSrt((await site.http.get(Uri.parse(vtt), headers: {'referer': source.referer})).body);
-        final started = DateTime.now(); // speed excludes resolving
+        final began = DateTime.now(); // speed excludes resolving
         var shown = -1;
         row.path = await hls.download(
           pickVariant(source.variants, height),
@@ -363,6 +521,7 @@ class Batch extends ChangeNotifier {
           muxing: () {
             row.state = RowState.muxing;
             speeds.remove(i);
+            free();
             release(); // the next episode downloads while this one muxes
             _report(jobs, speeds);
           },
@@ -373,13 +532,15 @@ class Batch extends ChangeNotifier {
             row
               ..state = RowState.downloading
               ..progress = done / total;
-            final seconds = DateTime.now().difference(started).inMilliseconds / 1000;
+            final seconds = DateTime.now().difference(began).inMilliseconds / 1000;
             speeds[i] = bytes / (seconds > 0.001 ? seconds : 0.001);
             _report(jobs, speeds);
           },
         );
         if (subtitles != null) await File('$dir/${_name(ep)}.srt').writeAsString(subtitles);
-        row.state = RowState.done;
+        row
+          ..state = RowState.done
+          ..bytes = File(row.path!).lengthSync();
         saved++;
       } catch (e) {
         if (e is hls.Cancelled || cancel.isSet) {
@@ -391,6 +552,7 @@ class Batch extends ChangeNotifier {
             ..error = brief(e);
         }
       }
+      free();
       speeds.remove(i);
       _report(jobs, speeds);
     }, stopped: () => cancel.isSet);
@@ -406,20 +568,18 @@ class Batch extends ChangeNotifier {
     overall = null;
     _cancel = null;
     notifyListeners();
-    try {
-      await native.serviceStop('${anime.title}: ${parts.join(', ')}');
-    } catch (_) {}
+    await hub._ended('${anime.title}: ${parts.join(', ')}');
   }
 
-  /// The status bar and notification for a running batch.
+  /// The status bar, the Downloads card and the notification for a running batch.
   void _report(List<int> jobs, Map<int, double> speeds) {
-    var finished = 0, muxing = 0, fetching = 0;
+    var ended = 0, muxing = 0, fetching = 0;
     var sum = 0.0;
     for (final i in jobs) {
       final row = rows[i];
       switch (row.state) {
         case RowState.done || RowState.failed:
-          finished++;
+          ended++;
           sum += 1;
         case RowState.muxing:
           muxing++;
@@ -431,21 +591,18 @@ class Batch extends ChangeNotifier {
           break;
       }
     }
+    finished = ended;
     overall = sum / jobs.length;
     final speed = speeds.values.fold(0.0, (a, b) => a + b);
     if (!stopping) {
       message = [
-        '$finished of ${jobs.length} done',
+        '$ended of ${jobs.length} done',
         if (fetching > 1) '$fetching downloading',
         if (muxing > 0) '$muxing muxing',
         if (speed > 0) '${(speed / 1e6).toStringAsFixed(1)} MB/s',
       ].join('  ·  ');
     }
     notifyListeners();
-    unawaited(
-      native
-          .serviceUpdate('${anime.title}: $finished of ${jobs.length} done', (overall! * 1000).round())
-          .catchError((_) {}),
-    );
+    hub._report();
   }
 }

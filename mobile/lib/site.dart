@@ -8,6 +8,7 @@ library;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:html/dom.dart' as dom;
@@ -21,6 +22,10 @@ import 'player.dart';
 export 'player.dart' show SiteError, cleanName;
 
 const mirrors = ['anikoto.net', 'anikoto.cz', 'anikoto.tv', 'anikoto.bz'];
+const browsePages = 10; // how deep into the most-watched list the welcome picks come from
+const sizeSamples = 8; // segments measured to estimate an episode's size
+const mp4Share = 0.93; // an .mp4 drops the transport stream's packet overhead
+
 const userAgent =
     'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36';
 
@@ -103,10 +108,11 @@ String pickVariant(Map<int, String> variants, int height) {
 
 /// A fetched response: the final URL (after redirects), status and body.
 class Page {
-  Page(this.url, this.status, this.bytes);
+  Page(this.url, this.status, this.bytes, [this.headers = const {}]);
   final Uri url;
   final int status;
   final Uint8List bytes;
+  final Map<String, String> headers;
   String get body => utf8.decode(bytes, allowMalformed: true);
 }
 
@@ -128,7 +134,7 @@ class Http {
     final response = await _client.send(request).timeout(timeout);
     final bytes = await response.stream.toBytes().timeout(timeout * 4);
     final at = response is http.BaseResponseWithUrl ? (response as http.BaseResponseWithUrl).url : url;
-    return Page(at, response.statusCode, bytes);
+    return Page(at, response.statusCode, bytes, response.headers);
   }
 
   /// GET, retrying once on a dropped connection, failing on a non-2xx status.
@@ -206,6 +212,57 @@ class Anikoto {
       return x1 != y1 ? x1 - y1 : x2 - y2;
     });
     return sorted;
+  }
+
+  /// Dubbed titles to greet the user with: a random page of the most watched, shuffled.
+  Future<List<Result>> browse({Random? random}) async {
+    final rng = random ?? Random();
+    Future<List<Result>> fetch(int n) async {
+      final url = Uri.https(mirror, '/filter', {'language[]': 'dub', 'sort': 'most-viewed', 'page': '$n'});
+      final doc = html.parse((await _open(url.toString())).body);
+      return [
+        for (final item in doc.querySelectorAll('#list-items .item'))
+          if (!_adult(item)) ?_result(item),
+      ];
+    }
+
+    var results = await fetch(1 + rng.nextInt(browsePages));
+    if (results.isEmpty) results = await fetch(1);
+    return results..shuffle(rng);
+  }
+
+  /// About how many bytes an episode takes at [height] (0 = best). The size of a few evenly
+  /// spaced segments is asked for, and scaled up to the whole playlist.
+  Future<int> episodeSize(Anime anime, Episode episode, int height, {bool dub = true}) async {
+    final source = await dubStream(anime, episode, height, dub);
+    final headers = {'referer': source.referer};
+    Future<int> measure(String playlist) async {
+      var url = Uri.parse(playlist);
+      var text = (await http.get(url, headers: headers)).body;
+      final variants = parseMaster(text, url);
+      if (variants.isNotEmpty) {
+        url = Uri.parse(pickVariant(variants, 0));
+        text = (await http.get(url, headers: headers)).body;
+      }
+      final segments = parseMedia(text, url).segments;
+      if (segments.isEmpty) throw SiteError('Empty playlist');
+      final count = min(sizeSamples, segments.length);
+      final sizes = await Future.wait([
+        for (var i = 0; i < count; i++) _length(Uri.parse(segments[(i + 0.5) * segments.length ~/ count]), headers),
+      ]);
+      return sizes.fold(0, (a, b) => a + b) * segments.length ~/ count;
+    }
+
+    final audio = source.audio;
+    final total = await measure(pickVariant(source.variants, height)) + (audio == null ? 0 : await measure(audio));
+    return (total * mp4Share).round();
+  }
+
+  /// A file's length, from a one-byte request.
+  Future<int> _length(Uri url, Map<String, String> headers) async {
+    final page = await http.get(url, headers: {...headers, 'range': 'bytes=0-0'});
+    final total = int.tryParse(page.headers['content-range']?.split('/').last ?? '');
+    return total ?? page.bytes.length; // no range support: that was the whole file
   }
 
   Future<Anime> anime(String url) async {
@@ -355,6 +412,12 @@ String? _englishSubtitles(dynamic tracks) {
   ];
   final full = english.where((t) => !'${t['label']}'.contains('Signs')).firstOrNull;
   return (full ?? english.firstOrNull)?['file'] as String?;
+}
+
+/// Not something to put on the first screen unasked. Searching still finds it.
+bool _adult(dom.Element item) {
+  final genres = item.querySelectorAll('.genre a').map((a) => a.text.trim().toLowerCase());
+  return genres.any((g) => g == 'ecchi' || g == 'hentai') || item.text.toUpperCase().contains('UNCENSORED');
 }
 
 Result? _result(dom.Element item) {

@@ -10,10 +10,12 @@ import '../site.dart';
 import '../state.dart';
 import '../storage.dart';
 import 'classic.dart';
-import 'search_page.dart';
+import 'downloads_page.dart';
+import 'grid.dart';
 
 class AnimePage extends StatefulWidget {
-  const AnimePage({super.key, required this.site, required this.search, required this.entry});
+  const AnimePage({super.key, required this.site, required this.search, required this.entry, required this.downloads});
+  final Downloads downloads;
   final Anikoto site;
   final Search search;
   final Entry entry;
@@ -45,7 +47,6 @@ class _AnimePageState extends State<AnimePage> {
   @override
   void dispose() {
     entry.removeListener(_changed);
-    _batch?.dispose();
     super.dispose();
   }
 
@@ -53,8 +54,8 @@ class _AnimePageState extends State<AnimePage> {
     if (!mounted) return;
     final anime = entry.anime;
     if (anime != null && _batch == null) {
-      _batch = Batch(widget.site, anime);
-      if (anime.episodes.isNotEmpty && !anime.episodes.any((e) => e.dub)) {
+      final batch = _batch = widget.downloads.batch(widget.site, anime, entry.result.url)..entry = entry;
+      if (!batch.started && !batch.original && anime.episodes.isNotEmpty && !anime.episodes.any((e) => e.dub)) {
         // Saying yes on opening ticks every episode, as dubbed shows start.
         WidgetsBinding.instance.addPostFrameCallback((_) async {
           if (await _offerOriginal()) _batch!.checkAll(true);
@@ -63,6 +64,7 @@ class _AnimePageState extends State<AnimePage> {
     }
     final heights = _heights;
     _height = heights.contains(_preferred) ? _preferred : heights.first;
+    if (!entry.loading) _batch?.estimate(_height);
     setState(() {});
   }
 
@@ -89,6 +91,7 @@ class _AnimePageState extends State<AnimePage> {
 
   Future<void> _pick(int height) async {
     setState(() => _height = _preferred = height);
+    _batch?.estimate(height);
     (await SharedPreferences.getInstance()).setInt('quality', height);
   }
 
@@ -149,54 +152,40 @@ class _AnimePageState extends State<AnimePage> {
     await showClassicDialog(context, title: 'Episode ${ep.num}', message: text);
   }
 
-  Future<bool> _confirmLeave() async {
-    final answer = await showClassicDialog(
-      context,
-      title: 'Anikoto Downloader',
-      message: 'Stop downloading and go back?',
-      icon: Icons.help,
-      buttons: const ['Keep going', 'Stop'],
-    );
-    if (answer == 'Stop') {
-      _batch?.stop();
-      return true;
-    }
-    return false;
-  }
+  void _showDownloads() => Navigator.of(context).push(
+    MaterialPageRoute(
+      builder: (_) => DownloadsPage(search: widget.search, downloads: widget.downloads),
+    ),
+  );
 
   @override
   Widget build(BuildContext context) {
     final batch = _batch;
     return ListenableBuilder(
       listenable: batch ?? entry,
-      builder: (context, _) {
-        final running = batch?.running ?? false;
-        return PopScope(
-          canPop: !running,
-          onPopInvokedWithResult: (didPop, _) async {
-            if (!didPop && await _confirmLeave() && context.mounted) Navigator.of(context).pop();
-          },
-          child: Scaffold(
-            body: SafeArea(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  TitleBar(title: entry.title, onBack: () => Navigator.of(context).maybePop()),
-                  _header(),
-                  Expanded(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
-                      child: ListPanel(child: batch == null ? _loading() : _episodes(batch)),
-                    ),
-                  ),
-                  _controls(batch),
-                  StatusBar(message: _message(batch), progress: batch?.overall),
-                ],
+      builder: (context, _) => Scaffold(
+        body: SafeArea(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              TitleBar(
+                title: entry.title,
+                onBack: () => Navigator.of(context).maybePop(),
+                action: DownloadsButton(downloads: widget.downloads, onTap: _showDownloads),
               ),
-            ),
+              _header(),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  child: ListPanel(child: batch == null ? _loading() : _episodes(batch)),
+                ),
+              ),
+              _controls(batch),
+              StatusBar(message: _message(batch), progress: batch?.overall),
+            ],
           ),
-        );
-      },
+        ),
+      ),
     );
   }
 
@@ -214,7 +203,10 @@ class _AnimePageState extends State<AnimePage> {
       padding: const EdgeInsets.fromLTRB(8, 8, 8, 6),
       child: Row(
         children: [
-          Poster(bytes: entry.poster, width: 48),
+          GestureDetector(
+            onLongPress: entry.poster == null ? null : () => showPoster(context, entry.title, entry.poster!),
+            child: Poster(bytes: entry.poster, width: 48),
+          ),
           const SizedBox(width: 10),
           Expanded(
             child: Column(
@@ -313,6 +305,8 @@ class _AnimePageState extends State<AnimePage> {
         ? 'No English\naudio'
         : !dub && row.state == RowState.idle
         ? 'Japanese'
+        : row.state == RowState.done && row.bytes > 0
+        ? 'Done\n${sizeName(row.bytes)}'
         : row.label;
     final color = switch (row.state) {
       RowState.failed => const Color(0xFFC00000),
@@ -326,6 +320,15 @@ class _AnimePageState extends State<AnimePage> {
     );
   }
 
+  /// What the checked episodes will take up.
+  String _size(Batch batch) {
+    final height = batch.running ? batch.height : _height;
+    final each = batch.sizes[height];
+    if (each == null) return batch.sizing(height) || entry.loading ? 'Checking size…' : 'Size unknown';
+    final count = batch.checked.where(batch.available).length;
+    return ['≈ ${sizeName(each)} per episode', if (count > 1) '≈ ${sizeName(each * count)} for $count'].join('  ·  ');
+  }
+
   Widget _controls(Batch? batch) {
     final running = batch?.running ?? false;
     final available = batch == null ? 0 : List.generate(batch.rows.length, batch.available).where((a) => a).length;
@@ -336,6 +339,13 @@ class _AnimePageState extends State<AnimePage> {
       padding: const EdgeInsets.fromLTRB(8, 6, 8, 4),
       child: Column(
         children: [
+          if (batch != null && hasAny) ...[
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Text(_size(batch), style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
+            ),
+            const SizedBox(height: 4),
+          ],
           Row(
             children: [
               const Expanded(child: Text('Episodes at once', style: TextStyle(fontSize: 14))),
@@ -353,7 +363,7 @@ class _AnimePageState extends State<AnimePage> {
               ClassicCombo<int>(
                 values: heights,
                 labels: heights.map(qualityName).toList(),
-                value: _height,
+                value: running && heights.contains(batch!.height) ? batch.height : _height,
                 onChanged: running || batch == null ? null : _pick,
               ),
               const SizedBox(width: 6),

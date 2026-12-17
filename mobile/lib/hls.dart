@@ -17,6 +17,7 @@ class Cancelled implements Exception {}
 class CancelToken {
   final _done = Completer<void>();
   bool get isSet => _done.isCompleted;
+  Future<void> get whenSet => _done.future;
   void set() {
     if (!_done.isCompleted) _done.complete();
   }

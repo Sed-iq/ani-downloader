@@ -9,8 +9,10 @@ change upstream only needs `pip install -U anikoto`.
 """
 import logging
 import queue
+import random
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
@@ -26,10 +28,13 @@ from anikoto.anikoto import clean_name, decrypt_source, player_parameters, signe
 _root.handlers[:] = _handlers
 _root.setLevel(_level)
 
-__all__ = ["Anikoto", "Anime", "Episode", "Result", "SiteError", "Stream", "brief", "clean_name", "pick_variant"]
+__all__ = ["Anikoto", "Anime", "Episode", "Result", "SiteError", "Stream", "brief", "clean_name", "pick_variant", "size_name"]
 
 MIRRORS = ("anikoto.net", "anikoto.cz", "anikoto.tv", "anikoto.bz")
 TIMEOUT = (15, 30)  # connect, read
+BROWSE_PAGES = 10   # how deep into the most-watched list the welcome picks come from
+SIZE_SAMPLES = 8    # segments measured to estimate an episode's size
+MP4_SHARE = 0.93    # an .mp4 drops the transport stream's packet overhead
 
 
 class SiteError(Exception):
@@ -163,6 +168,43 @@ class Anikoto:
                 break
         return sorted(results.values(), key=lambda r: rank(query, r))
 
+    def browse(self):
+        """Dubbed titles to greet the user with: a random page of the most watched, shuffled."""
+        def fetch(n):
+            params = {"language[]": "dub", "sort": "most-viewed", "page": n}
+            page = self._open(f"https://{self.mirror}/filter?" + urlencode(params))
+            items = BeautifulSoup(page.text, "html.parser").select("#list-items .item")
+            return [hit for hit in (_result(i) for i in items if not _adult(i)) if hit]
+
+        results = fetch(random.randint(1, BROWSE_PAGES)) or fetch(1)
+        random.shuffle(results)
+        return results
+
+    def episode_size(self, anime, episode, height=0):
+        """About how many bytes an episode takes at `height` (0 = best). The size of a few
+        evenly spaced segments is asked for, and scaled up to the whole playlist."""
+        stream = self.dub_stream(anime, episode, height)
+        referer = {"referer": stream.referer}
+        url = pick_variant(stream.variants, height)
+        media = m3u8.loads(self._get(url, headers=referer).text, uri=url)
+        if media.is_variant:
+            url = max(media.playlists, key=lambda p: p.stream_info.bandwidth or 0).absolute_uri
+            media = m3u8.loads(self._get(url, headers=referer).text, uri=url)
+        segments = media.segments
+        if not segments:
+            raise SiteError("Empty playlist")
+        count = min(SIZE_SAMPLES, len(segments))
+
+        def length(i):
+            segment = segments[int((i + 0.5) * len(segments) / count)]
+            r = self._get(segment.absolute_uri, headers={**referer, "range": "bytes=0-0"})
+            total = r.headers.get("content-range", "").rpartition("/")[2]
+            return int(total) if total.isdigit() else len(r.content)  # no range support: the whole file
+
+        with ThreadPoolExecutor(count) as pool:
+            sizes = list(pool.map(length, range(count)))
+        return round(sum(sizes) * len(segments) / count * MP4_SHARE)
+
     def anime(self, url):
         page = self._open(url)
         found = re.search(r"/anime/getinfo/(\d+)", page.text)
@@ -269,6 +311,16 @@ class Anikoto:
             res = p.stream_info.resolution
             variants[res[1] if res else 0] = p.absolute_uri  # highest bandwidth wins per height
         return variants
+
+
+def _adult(item):
+    """Not something to put on the first screen unasked. Searching still finds it."""
+    genres = {a.get_text(strip=True).lower() for a in item.select(".genre a")}
+    return bool(genres & {"ecchi", "hentai"}) or "UNCENSORED" in item.get_text().upper()
+
+
+def size_name(size):
+    return f"{size / 1e9:.1f} GB" if size >= 1e9 else f"{max(1, round(size / 1e6))} MB"
 
 
 def _result(item):

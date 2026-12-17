@@ -123,9 +123,10 @@ class _ClassicButtonState extends State<ClassicButton> {
 
 /// A navy-gradient caption with an optional back button.
 class TitleBar extends StatelessWidget {
-  const TitleBar({super.key, required this.title, this.onBack});
+  const TitleBar({super.key, required this.title, this.onBack, this.action});
   final String title;
   final VoidCallback? onBack;
+  final Widget? action; // at the right end
 
   @override
   Widget build(BuildContext context) => Container(
@@ -149,6 +150,7 @@ class TitleBar extends StatelessWidget {
             style: const TextStyle(color: Win.light, fontWeight: FontWeight.bold, fontSize: 15),
           ),
         ),
+        ?action,
       ],
     ),
   );

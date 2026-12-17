@@ -29,6 +29,9 @@ Future<String> remux(String ts, String dest, String? audio) async {
   return saved;
 }
 
+/// Leave for the home screen with the app, and any downloads, still running.
+Future<void> moveToBackground() => _channel.invokeMethod('background');
+
 /// Start the foreground service. Call while the app is on screen.
 Future<void> serviceStart(String text) => _channel.invokeMethod('serviceStart', {'text': text});
 
